@@ -13,13 +13,14 @@ name: 'Build OpenWrt x86_64'
   'workflow_dispatch':
     'inputs':
       'channel':
-        'default': 'edge'
-        'description': 'Release channel embedded into the binary.'
+        'default': 'development'
+        'description': |
+          Release channel embedded into the binary.  Use development for custom builds, since the other channels enable update checks that may replace them.
         'options':
+          - 'development'
           - 'edge'
           - 'beta'
           - 'release'
-          - 'development'
         'required': true
         'type': 'choice'
       'version':
@@ -65,15 +66,39 @@ name: 'Build OpenWrt x86_64'
         'with':
           'cache': true
           'go-version-file': 'go.mod'
-      - 'name': 'Set environment variables'
+      - 'name': 'Fetch upstream tags'
         'run': |
+          # A fork might not have any tags, while scripts/make/version.sh needs
+          # them for the edge, beta, and release channels.  Fetching the tags
+          # from upstream is best-effort: the build falls back to a development
+          # version below when they are still not available.
+          git remote add upstream 'https://github.com/AdguardTeam/AdGuardHome.git' || true
+          git fetch --tags --force upstream || true
+      - 'name': 'Set environment variables'
+        'env':
+          'INPUT_VERSION': ${{ inputs.version }}
+        'run': |
+          set -eu
+
           source_date_epoch="$(git log -1 --format=%ct)"
           printf 'SOURCE_DATE_EPOCH=%s\n' "$source_date_epoch" >> "$GITHUB_ENV"
 
-          version="${{ inputs.version }}"
+          version="${INPUT_VERSION}"
           if [ -z "$version" ]; then
-              version="$(sh ./scripts/make/version.sh)"
+              if ! version="$(sh ./scripts/make/version.sh)"; then
+                  # The checkout is not tagged, so the edge, beta, and release
+                  # channels cannot be calculated.  Use a valid development
+                  # version instead of failing the build.
+                  #
+                  # Also build for the development channel in this case, since
+                  # the beta and release channels enable update checks that
+                  # would replace this custom build with an official release.
+                  echo '::warning::Failed to calculate the version with scripts/make/version.sh; using a development version and channel.'
+                  version="v0.0.0-dev.$(git rev-list --count origin/master..HEAD)+$(git rev-parse --short HEAD)"
+                  echo 'CHANNEL=development' >> "$GITHUB_ENV"
+              fi
           fi
+
           printf 'APP_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
       - 'name': 'Install frontend dependencies'
         'run': 'make js-deps'
@@ -113,8 +138,14 @@ name: 'Build OpenWrt x86_64'
         'run': |
           binary="${DIST_DIR}/AdGuardHome_linux_amd64/AdGuardHome/AdGuardHome"
           chmod +x "$binary"
+          test -s "$binary"
+
+          # AdGuard Home has no --version flag, so inspect the executable
+          # instead of running the server.  go version reads the embedded build
+          # info without executing the binary.
           file "$binary"
-          "$binary" --version
+          file "$binary" | grep -q 'ELF 64-bit LSB'
+          go version -m "$binary" | head -n 20
       - 'name': 'Upload artifacts'
         'uses': 'actions/upload-artifact@v7'
         'with':
