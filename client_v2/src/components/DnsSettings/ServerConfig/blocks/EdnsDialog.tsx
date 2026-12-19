@@ -5,6 +5,7 @@ import intl from 'panel/common/intl';
 import { ConfigDialog } from 'panel/common/ui/ConfigDialog';
 import { Input } from 'panel/common/controls/Input';
 import { Radio } from 'panel/common/controls/Radio';
+import { SwitchGroup } from 'panel/common/ui/SettingsGroup';
 import { EDNS_MODES } from 'panel/helpers/constants';
 import { getEdnsOptions } from '../../helpers';
 import { validateRequiredValue, validateIp } from 'panel/helpers/validators';
@@ -47,12 +48,23 @@ export const EdnsDialog = (props: Props) => {
         }
     });
 
+    // ECS client identification flag — plain signal synced from store
+    const [ednsCsUseClientAddr, setEdnsCsUseClientAddr] = createSignal(
+        dnsConfigState.edns_cs_use_client_addr ?? false,
+    );
+    createEffect(() => {
+        if (props.open()) {
+            setEdnsCsUseClientAddr(dnsConfigState.edns_cs_use_client_addr ?? false);
+        }
+    });
+
     const handleSubmit = () => {
         // Bugfix: submit-time validation
         if (ednsCsUseCustom() && ednsCsCustomIp.validate()) return;
 
         const payload: Record<string, unknown> = {
             edns_cs_use_custom: ednsCsUseCustom(),
+            edns_cs_use_client_addr: ednsCsUseClientAddr(),
         };
         if (ednsCsUseCustom()) {
             payload.edns_cs_custom_ip = ednsCsCustomIp.value();
@@ -94,6 +106,16 @@ export const EdnsDialog = (props: Props) => {
                         onCard
                     />
                 </div>
+                <SwitchGroup
+                    id="edns_cs_use_client_addr"
+                    title={intl.getMessage('dns_edns_use_client_addr')}
+                    description={intl.getMessage('dns_edns_use_client_addr_desc')}
+                    checked={ednsCsUseClientAddr()}
+                    onChange={(e: Event) =>
+                        setEdnsCsUseClientAddr((e.target as HTMLInputElement).checked)
+                    }
+                    disabled={props.processing || !dnsConfigState.edns_cs_enabled}
+                />
             </div>
         </ConfigDialog>
     );

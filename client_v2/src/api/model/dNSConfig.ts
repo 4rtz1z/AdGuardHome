@@ -41,6 +41,7 @@ export interface DNSConfig {
     edns_cs_enabled?: boolean;
     edns_cs_use_custom?: boolean;
     edns_cs_custom_ip?: string;
+    edns_cs_use_client_addr?: boolean;
     disable_ipv6?: boolean;
     dnssec_enabled?: boolean;
     cache_size?: number;

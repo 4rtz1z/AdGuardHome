@@ -1,0 +1,128 @@
+# Builds AdGuard Home for OpenWrt on Linux x86_64 (amd64).
+#
+# This workflow is started manually from the Actions tab.  ./scripts/make/
+# go-build.sh disables CGO, so the resulting binary is statically linked and
+# runs on both glibc- and musl-based systems, including OpenWrt x86_64.
+#
+# NOTE:  The frontend is built from client_v2, and its output is embedded into
+# the binary from the build directory by main.go.
+
+name: 'Build OpenWrt x86_64'
+
+'on':
+  'workflow_dispatch':
+    'inputs':
+      'channel':
+        'default': 'edge'
+        'description': 'Release channel embedded into the binary.'
+        'options':
+          - 'edge'
+          - 'beta'
+          - 'release'
+          - 'development'
+        'required': true
+        'type': 'choice'
+      'version':
+        'default': ''
+        'description': |
+          Version to embed, for example v0.107.75.  Leave empty to calculate it with scripts/make/version.sh.
+        'required': false
+        'type': 'string'
+
+'env':
+  'CHANNEL': |-
+    ${{ inputs.channel }}
+  'CLIENT_DIR': 'client_v2'
+  'DIST_DIR': 'dist'
+
+# Only read access is needed, since the artifacts are uploaded to the workflow
+# run itself and no releases are created.
+'permissions':
+  'contents': 'read'
+
+'jobs':
+  'BuildOpenWrt':
+    'name': 'Build linux/amd64'
+    'runs-on': 'ubuntu-latest'
+    'steps':
+      - 'name': 'Checkout'
+        'uses': 'actions/checkout@v6'
+        'with':
+          # Fetch all branches and tags to make the version script work.
+          'fetch-depth': 0
+          # Set to false to avoid GITHUB_TOKEN leaking.
+          'persist-credentials': false
+      - 'name': 'Set up Node.js'
+        'uses': 'actions/setup-node@v7'
+        'with':
+          'cache': 'npm'
+          'cache-dependency-path': 'client_v2/package-lock.json'
+          # Keep in sync with the FRONTEND_BASE_IMAGE used by the upstream
+          # workflows (adguard/home-js-builder).
+          'node-version': '24'
+      - 'name': 'Set up Go'
+        'uses': 'actions/setup-go@v7'
+        'with':
+          'cache': true
+          'go-version-file': 'go.mod'
+      - 'name': 'Set environment variables'
+        'run': |
+          source_date_epoch="$(git log -1 --format=%ct)"
+          printf 'SOURCE_DATE_EPOCH=%s\n' "$source_date_epoch" >> "$GITHUB_ENV"
+
+          version="${{ inputs.version }}"
+          if [ -z "$version" ]; then
+              version="$(sh ./scripts/make/version.sh)"
+          fi
+          printf 'APP_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
+      - 'name': 'Install frontend dependencies'
+        'run': 'make js-deps'
+      - 'name': 'Build frontend'
+        'run': 'make js-build'
+      - 'name': 'Build backend'
+        'run': |
+          make \
+              ARCH='amd64' \
+              CHANNEL="${CHANNEL}" \
+              DIST_DIR="${DIST_DIR}" \
+              FRONTEND_PREBUILT=1 \
+              OS='linux' \
+              SIGN=0 \
+              SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH}" \
+              VERSION="${APP_VERSION}" \
+              build-release \
+              ;
+      - 'name': 'Pack artifacts'
+        'run': |
+          make \
+              ARCH='amd64' \
+              CHANNEL="${CHANNEL}" \
+              DIST_DIR="${DIST_DIR}" \
+              OS='linux' \
+              VERSION="${APP_VERSION}" \
+              pack-release \
+              ;
+      - 'name': 'Prepare OpenWrt artifacts'
+        'run': |
+          tarball="AdGuardHome_openwrt_x86_64_${APP_VERSION}.tar.gz"
+          cp "${DIST_DIR}/AdGuardHome_linux_amd64.tar.gz" "${DIST_DIR}/${tarball}"
+
+          # Keep the archive names in checksums.txt relative to DIST_DIR.
+          ( cd "${DIST_DIR}" && sha256sum "$tarball" >> checksums.txt )
+      - 'name': 'Smoke test'
+        'run': |
+          binary="${DIST_DIR}/AdGuardHome_linux_amd64/AdGuardHome/AdGuardHome"
+          chmod +x "$binary"
+          file "$binary"
+          "$binary" --version
+      - 'name': 'Upload artifacts'
+        'uses': 'actions/upload-artifact@v7'
+        'with':
+          'if-no-files-found': 'error'
+          'name': 'AdGuardHome-openwrt-x86_64'
+          'path': |
+            dist/AdGuardHome_openwrt_x86_64_*.tar.gz
+            dist/AdGuardHome_linux_amd64.tar.gz
+            dist/AdGuardHome_linux_amd64/AdGuardHome/AdGuardHome
+            dist/checksums.txt
+          'retention-days': 14

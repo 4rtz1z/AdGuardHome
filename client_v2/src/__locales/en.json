@@ -246,6 +246,8 @@
   "dns_edns_option_custom": "Use custom IP address",
   "dns_edns_option_default": "Use default EDNS Client Subnet",
   "dns_edns_title": "EDNS Client Subnet",
+  "dns_edns_use_client_addr": "Use client address from ECS",
+  "dns_edns_use_client_addr_desc": "Identify clients by their EDNS Client Subnet instead of the connection address. Only applies to requests from trusted proxies with a /32 or /128 subnet. The ECS option is then not passed on to upstreams, and neither is ECS from other senders.",
   "dns_fallback_dns_desc": "Sets fallback DNS servers to use when upstream DNS servers are unavailable",
   "dns_fallback_dns_desc_2": "Use the same syntax as for the <a>upstream DNS servers</a>",
   "dns_fallback_dns_label": "Fallback DNS servers, one per line",

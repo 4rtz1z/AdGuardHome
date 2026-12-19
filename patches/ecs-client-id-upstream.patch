@@ -1,0 +1,1186 @@
+diff --git a/client/src/__locales/en.json b/client/src/__locales/en.json
+index 91683410..0e7197e5 100644
+--- a/client/src/__locales/en.json
++++ b/client/src/__locales/en.json
+@@ -251,6 +251,8 @@
+   "edns_enable": "Enable EDNS client subnet",
+   "edns_use_custom_ip": "Use custom IP for EDNS",
+   "edns_use_custom_ip_desc": "Allow to use custom IP for EDNS",
++  "edns_use_client_addr": "Use client address from ECS",
++  "edns_use_client_addr_desc": "Identify clients by their EDNS Client Subnet instead of the connection address. Only applies to requests from trusted proxies with a /32 or /128 subnet. The ECS option is then not passed on to upstreams, and neither is ECS from other senders.",
+   "elapsed": "Elapsed",
+   "empty_response_status": "Empty",
+   "enable_protection": "Enable protection",
+diff --git a/client/src/components/Settings/Dns/Config/Form.tsx b/client/src/components/Settings/Dns/Config/Form.tsx
+index 1138e5d9..6c8d4bcf 100644
+--- a/client/src/components/Settings/Dns/Config/Form.tsx
++++ b/client/src/components/Settings/Dns/Config/Form.tsx
+@@ -19,6 +19,7 @@ type FormData = {
+     edns_cs_enabled: boolean;
+     edns_cs_use_custom: boolean;
+     edns_cs_custom_ip?: string;
++    edns_cs_use_client_addr?: boolean;
+     dnssec_enabled: boolean;
+     disable_ipv6: boolean;
+     blocking_mode: string;
+@@ -277,6 +278,24 @@ const Form = ({ processing, initialValues, onSubmit }: Props) => {
+                     )}
+                 </div>
+ 
++                <div className="col-12">
++                    <div className="form__group form__group--settings">
++                        <Controller
++                            name="edns_cs_use_client_addr"
++                            control={control}
++                            render={({ field }) => (
++                                <Checkbox
++                                    {...field}
++                                    data-testid="dns_config_edns_use_client_addr"
++                                    title={t('edns_use_client_addr')}
++                                    subtitle={t('edns_use_client_addr_desc')}
++                                    disabled={processing || !edns_cs_enabled}
++                                />
++                            )}
++                        />
++                    </div>
++                </div>
++
+                 {checkboxes.map(({ name, placeholder, subtitle }) => (
+                     <div className="col-12" key={name}>
+                         <div className="form__group form__group--settings">
+diff --git a/client/src/components/Settings/Dns/Config/index.tsx b/client/src/components/Settings/Dns/Config/index.tsx
+index 3529b98d..dd30f759 100644
+--- a/client/src/components/Settings/Dns/Config/index.tsx
++++ b/client/src/components/Settings/Dns/Config/index.tsx
+@@ -23,6 +23,7 @@ const Config = () => {
+         edns_cs_enabled,
+         edns_cs_use_custom,
+         edns_cs_custom_ip,
++        edns_cs_use_client_addr,
+         dnssec_enabled,
+         disable_ipv6,
+         processingSetConfig,
+@@ -50,6 +51,7 @@ const Config = () => {
+                         dnssec_enabled,
+                         edns_cs_use_custom,
+                         edns_cs_custom_ip,
++                        edns_cs_use_client_addr,
+                     }}
+                     onSubmit={handleFormSubmit}
+                     processing={processingSetConfig}
+diff --git a/client/src/initialState.ts b/client/src/initialState.ts
+index 7cc2855f..dd66db0a 100644
+--- a/client/src/initialState.ts
++++ b/client/src/initialState.ts
+@@ -329,6 +329,7 @@ export type DnsConfigData = {
+     ratelimit_subnet_len_ipv6?: number;
+     edns_cs_use_custom?: boolean;
+     edns_cs_custom_ip?: string;
++    edns_cs_use_client_addr?: boolean;
+     cache_enabled?: boolean;
+     cache_size?: number;
+     cache_ttl_max?: number;
+@@ -502,6 +503,7 @@ export const initialState: RootState = {
+         blocked_response_ttl: 10,
+         upstream_timeout: 10,
+         edns_cs_enabled: false,
++        edns_cs_use_client_addr: false,
+         disable_ipv6: false,
+         dnssec_enabled: false,
+         upstream_dns_file: '',
+diff --git a/client/src/reducers/dnsConfig.ts b/client/src/reducers/dnsConfig.ts
+index 20495771..2583d9fd 100644
+--- a/client/src/reducers/dnsConfig.ts
++++ b/client/src/reducers/dnsConfig.ts
+@@ -68,6 +68,7 @@ const dnsConfig = handleActions(
+         blocked_response_ttl: 10,
+         upstream_timeout: 10,
+         edns_cs_enabled: false,
++        edns_cs_use_client_addr: false,
+         disable_ipv6: false,
+         dnssec_enabled: false,
+         upstream_dns_file: '',
+diff --git a/internal/configmgr/dns.go b/internal/configmgr/dns.go
+index 01011e3e..0fd7ab58 100644
+--- a/internal/configmgr/dns.go
++++ b/internal/configmgr/dns.go
+@@ -205,6 +205,14 @@ type EDNSClientSubnet struct {
+ 
+ 	// UseCustom defines if CustomIP should be used.
+ 	UseCustom bool `yaml:"use_custom"`
++
++	// UseClientAddrFromECS defines if the EDNS Client Subnet is used for
++	// client identification instead of the connection address.  It only
++	// applies to requests from trusted proxies and to ECS options with a host
++	// prefix, that is /32 for IPv4 and /128 for IPv6.  An ECS option used this
++	// way is not passed on to the upstreams, and neither is ECS from senders that
++	// are not trusted proxies while this is enabled.
++	UseClientAddrFromECS bool `yaml:"use_client_addr_from_ecs"`
+ }
+ 
+ // PendingRequests is a block with pending requests configuration.
+diff --git a/internal/dnsforward/config.go b/internal/dnsforward/config.go
+index 8d6363b9..a5f685fa 100644
+--- a/internal/dnsforward/config.go
++++ b/internal/dnsforward/config.go
+@@ -180,6 +180,14 @@ type EDNSClientSubnet struct {
+ 
+ 	// UseCustom defines if CustomIP should be used.
+ 	UseCustom bool `yaml:"use_custom"`
++
++	// UseClientAddrFromECS defines if the EDNS Client Subnet is used for
++	// client identification instead of the connection address.  It only
++	// applies to requests from trusted proxies and to ECS options with a host
++	// prefix, that is /32 for IPv4 and /128 for IPv6.  An ECS option used this
++	// way is not passed on to the upstreams, and neither is ECS from senders that
++	// are not trusted proxies while this is enabled.
++	UseClientAddrFromECS bool `yaml:"use_client_addr_from_ecs"`
+ }
+ 
+ // TLSConfig contains the TLS configuration settings for DNSCrypt,
+diff --git a/internal/dnsforward/context.go b/internal/dnsforward/context.go
+index e3be4dd8..82779ccd 100644
+--- a/internal/dnsforward/context.go
++++ b/internal/dnsforward/context.go
+@@ -3,6 +3,7 @@ package dnsforward
+ import (
+ 	"context"
+ 	"fmt"
++	"net/netip"
+ )
+ 
+ // ctxKey is the type for context keys.
+@@ -11,6 +12,7 @@ type ctxKey int
+ // Context key values.
+ const (
+ 	ctxKeyClientID ctxKey = iota
++	ctxKeyECSClientAddr
+ )
+ 
+ // contextWithClientID returns a new context with the given ID.
+@@ -32,3 +34,23 @@ func clientIDFromContext(ctx context.Context) (id string, ok bool) {
+ 
+ 	return id, true
+ }
++
++// contextWithECSClientAddr returns a new context with the ECS client address.
++func contextWithECSClientAddr(parent context.Context, addr netip.Addr) (ctx context.Context) {
++	return context.WithValue(parent, ctxKeyECSClientAddr, addr)
++}
++
++// ecsClientAddrFromContext returns the ECS client address for this request.
++func ecsClientAddrFromContext(ctx context.Context) (addr netip.Addr, ok bool) {
++	v := ctx.Value(ctxKeyECSClientAddr)
++	if v == nil {
++		return addr, false
++	}
++
++	addr, ok = v.(netip.Addr)
++	if !ok {
++		panic(fmt.Errorf("bad type for ctxKeyECSClientAddr: %T(%[1]v)", v))
++	}
++
++	return addr, true
++}
+diff --git a/internal/dnsforward/dnsforward.go b/internal/dnsforward/dnsforward.go
+index 98c42a3c..b9696929 100644
+--- a/internal/dnsforward/dnsforward.go
++++ b/internal/dnsforward/dnsforward.go
+@@ -306,9 +306,10 @@ func (s *Server) WriteDiskConfig(dc *configmgr.DNSConfig) {
+ 	sc := s.conf.Config
+ 
+ 	dc.EDNSClientSubnet = &configmgr.EDNSClientSubnet{
+-		CustomIP:  sc.EDNSClientSubnet.CustomIP,
+-		Enabled:   sc.EDNSClientSubnet.Enabled,
+-		UseCustom: sc.EDNSClientSubnet.UseCustom,
++		CustomIP:             sc.EDNSClientSubnet.CustomIP,
++		Enabled:              sc.EDNSClientSubnet.Enabled,
++		UseCustom:            sc.EDNSClientSubnet.UseCustom,
++		UseClientAddrFromECS: sc.EDNSClientSubnet.UseClientAddrFromECS,
+ 	}
+ 
+ 	dc.IpsetListFileName = sc.IpsetListFileName
+diff --git a/internal/dnsforward/ecs_internal_test.go b/internal/dnsforward/ecs_internal_test.go
+new file mode 100644
+index 00000000..fc2bb5c0
+--- /dev/null
++++ b/internal/dnsforward/ecs_internal_test.go
+@@ -0,0 +1,354 @@
++package dnsforward
++
++import (
++	"net"
++	"net/netip"
++	"testing"
++
++	"github.com/AdguardTeam/dnsproxy/proxy"
++	"github.com/AdguardTeam/golibs/netutil"
++	"github.com/AdguardTeam/golibs/testutil"
++	"github.com/miekg/dns"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// TestECSClientAddr is a test for the ecsClientAddr function.
++func TestECSClientAddr(t *testing.T) {
++	t.Parallel()
++
++	testCases := []struct {
++		name   string
++		msg    func(t *testing.T) *dns.Msg
++		wantOK bool
++		wantIP netip.Addr
++	}{{
++		name: "no_opt",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			return new(dns.Msg)
++		},
++	}, {
++		name: "opt_without_ecs",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			o := new(dns.OPT)
++			o.Hdr.Name = "."
++			o.Hdr.Rrtype = dns.TypeOPT
++			m = new(dns.Msg)
++			m.Extra = append(m.Extra, o)
++			return m
++		},
++	}, {
++		name: "ecs_v4",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			return newTestMsgWithECS(t, 1, 32, "1.2.3.4")
++		},
++		wantOK: true,
++		wantIP: netip.MustParseAddr("1.2.3.4"),
++	}, {
++		name: "ecs_v6",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			return newTestMsgWithECS(t, 2, 128, "2001:db8::1")
++		},
++		wantOK: true,
++		wantIP: netip.MustParseAddr("2001:db8::1"),
++	}, {
++		name: "ecs_v4_subnet",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			// A subnet doesn't identify a single client.
++			return newTestMsgWithECS(t, 1, 24, "1.2.3.0")
++		},
++	}, {
++		name: "ecs_v6_subnet",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			return newTestMsgWithECS(t, 2, 56, "2001:db8::")
++		},
++	}, {
++		name: "ecs_unknown_family",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			return newTestMsgWithECS(t, 3, 32, "1.2.3.4")
++		},
++	}, {
++		name: "ecs_unspecified",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			return newTestMsgWithECS(t, 1, 32, "0.0.0.0")
++		},
++	}, {
++		name: "ecs_invalid_v4",
++		msg: func(t *testing.T) (m *dns.Msg) {
++			// A v6 address advertised as an IPv4 ECS option should be skipped.
++			return newTestMsgWithECS(t, 1, 32, "2001:db8::1")
++		},
++	}}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++
++			addr, ok := ecsClientAddr(tc.msg(t))
++			assert.Equal(t, tc.wantOK, ok)
++			if tc.wantOK {
++				assert.Equal(t, tc.wantIP, addr)
++			} else {
++				assert.False(t, addr.IsValid())
++			}
++		})
++	}
++}
++
++// newTestMsgWithECS returns a new DNS message with an EDNS Client Subnet
++// option using the given family, netmask and address.
++func newTestMsgWithECS(t *testing.T, family uint16, netmask uint8, addr string) (m *dns.Msg) {
++	t.Helper()
++
++	ip := net.ParseIP(addr)
++	require.NotNil(t, ip)
++
++	o := &dns.OPT{
++		Hdr: dns.RR_Header{
++			Name:   ".",
++			Rrtype: dns.TypeOPT,
++		},
++	}
++	o.SetUDPSize(4096)
++
++	e := &dns.EDNS0_SUBNET{
++		Code:          dns.EDNS0SUBNET,
++		Family:        family,
++		SourceNetmask: netmask,
++		SourceScope:   0,
++		Address:       ip,
++	}
++	o.Option = append(o.Option, e)
++
++	m = new(dns.Msg)
++	m.Extra = append(m.Extra, o)
++
++	return m
++}
++
++// TestDNSContext_clientAddr is a test for the clientAddr method.
++func TestDNSContext_clientAddr(t *testing.T) {
++	t.Parallel()
++
++	const (
++		connAddr = "192.168.1.1"
++		ecsAddr  = "192.168.1.100"
++	)
++
++	dctx := &dnsContext{
++		proxyCtx: &proxy.DNSContext{
++			Addr: netip.AddrPortFrom(netip.MustParseAddr(connAddr), 53),
++		},
++	}
++
++	// Without ECS, the connection address is used.
++	assert.Equal(t, netip.MustParseAddr(connAddr), dctx.clientAddr())
++
++	// With ECS set, it takes precedence.
++	dctx.ecsClientAddr = netip.MustParseAddr(ecsAddr)
++	assert.Equal(t, netip.MustParseAddr(ecsAddr), dctx.clientAddr())
++
++	// Clearing it falls back again.
++	dctx.ecsClientAddr = netip.Addr{}
++	assert.Equal(t, netip.MustParseAddr(connAddr), dctx.clientAddr())
++}
++
++// TestServer_withECSClientAddr is a test for the withECSClientAddr method.
++func TestServer_withECSClientAddr(t *testing.T) {
++	t.Parallel()
++
++	var (
++		proxyAddr     = netip.MustParseAddr("192.0.2.1")
++		otherAddr     = netip.MustParseAddr("192.0.2.2")
++		ecsAddr       = netip.MustParseAddr("192.0.2.100")
++		trustedPrefix = netip.MustParsePrefix("192.0.2.1/32")
++	)
++
++	testCases := []struct {
++		remote  netip.Addr
++		req     *dns.Msg
++		want    netip.Addr
++		name    string
++		enabled bool
++		// wantECS is whether the request still carries ECS afterwards.
++		wantECS bool
++	}{{
++		remote:  proxyAddr,
++		req:     newTestMsgWithECS(t, 1, 32, ecsAddr.String()),
++		want:    ecsAddr,
++		name:    "trusted",
++		wantECS: false,
++		enabled: true,
++	}, {
++		remote:  netip.AddrFrom16(proxyAddr.As16()),
++		req:     newTestMsgWithECS(t, 1, 32, ecsAddr.String()),
++		want:    ecsAddr,
++		name:    "trusted_mapped",
++		wantECS: false,
++		enabled: true,
++	}, {
++		remote:  proxyAddr,
++		req:     newTestMsgWithECS(t, 1, 32, ecsAddr.String()),
++		want:    proxyAddr,
++		name:    "disabled",
++		wantECS: true,
++		enabled: false,
++	}, {
++		remote:  otherAddr,
++		req:     newTestMsgWithECS(t, 1, 32, ecsAddr.String()),
++		want:    otherAddr,
++		name:    "untrusted",
++		wantECS: false,
++		enabled: true,
++	}, {
++		remote:  proxyAddr,
++		req:     newTestMsgWithECS(t, 1, 24, "192.0.2.0"),
++		want:    proxyAddr,
++		name:    "trusted_subnet",
++		wantECS: true,
++		enabled: true,
++	}, {
++		remote:  proxyAddr,
++		req:     new(dns.Msg),
++		want:    proxyAddr,
++		name:    "trusted_no_ecs",
++		wantECS: false,
++		enabled: true,
++	}, {
++		remote:  otherAddr,
++		req:     newTestMsgWithECS(t, 1, 24, "192.0.2.0"),
++		want:    otherAddr,
++		name:    "untrusted_subnet",
++		wantECS: false,
++		enabled: true,
++	}}
++
++	for _, tc := range testCases {
++		t.Run(tc.name, func(t *testing.T) {
++			t.Parallel()
++
++			s := &Server{
++				conf: ServerConfig{
++					Config: Config{
++						EDNSClientSubnet: &EDNSClientSubnet{
++							UseClientAddrFromECS: tc.enabled,
++						},
++						TrustedProxies: []netutil.Prefix{{Prefix: trustedPrefix}},
++					},
++				},
++			}
++
++			pctx := &proxy.DNSContext{
++				Req:  tc.req,
++				Addr: netip.AddrPortFrom(tc.remote, 53),
++			}
++
++			ctx := testutil.ContextWithTimeout(t, testTimeout)
++			ctx, got := s.withECSClientAddr(ctx, pctx)
++			assert.Equal(t, tc.want, got)
++
++			ctxAddr, ok := ecsClientAddrFromContext(ctx)
++			if tc.want == tc.remote {
++				assert.False(t, ok)
++			} else {
++				require.True(t, ok)
++				assert.Equal(t, tc.want, ctxAddr)
++			}
++
++			// A used ECS option, and any from an untrusted sender, must not
++			// reach the upstreams; the rest of the OPT record stays.
++			assert.Equal(t, tc.wantECS, hasECS(tc.req))
++			if len(tc.req.Extra) > 0 {
++				assert.NotNil(t, tc.req.IsEdns0())
++			}
++		})
++	}
++}
++
++// TestRemoveECS is a test for the removeECS function.
++func TestRemoveECS(t *testing.T) {
++	t.Parallel()
++
++	t.Run("no_opt", func(t *testing.T) {
++		t.Parallel()
++
++		m := new(dns.Msg)
++		removeECS(m)
++		assert.Nil(t, m.IsEdns0())
++	})
++
++	t.Run("ecs_and_cookie", func(t *testing.T) {
++		t.Parallel()
++
++		m := newTestMsgWithECS(t, 1, 32, "192.0.2.100")
++		opt := m.IsEdns0()
++		cookie := &dns.EDNS0_COOKIE{Code: dns.EDNS0COOKIE, Cookie: "0123456789abcdef"}
++		opt.Option = append(opt.Option, cookie)
++
++		removeECS(m)
++
++		require.NotNil(t, m.IsEdns0())
++		assert.Equal(t, []dns.EDNS0{cookie}, m.IsEdns0().Option)
++		assert.Equal(t, uint16(4096), m.IsEdns0().UDPSize())
++	})
++}
++
++// hasECS returns true if m carries an EDNS Client Subnet option.
++func hasECS(m *dns.Msg) (ok bool) {
++	opt := m.IsEdns0()
++	if opt == nil {
++		return false
++	}
++
++	for _, o := range opt.Option {
++		if _, ok = o.(*dns.EDNS0_SUBNET); ok {
++			return true
++		}
++	}
++
++	return false
++}
++
++// TestServer_setCustomUpstream_ecs checks that the custom upstream
++// configuration is looked up by the client address taken from ECS.
++func TestServer_setCustomUpstream_ecs(t *testing.T) {
++	t.Parallel()
++
++	var (
++		proxyAddr = netip.MustParseAddr("192.0.2.1")
++		ecsAddr   = netip.MustParseAddr("192.0.2.100")
++	)
++
++	wantConf := &proxy.CustomUpstreamConfig{}
++
++	var gotAddr netip.Addr
++	s := &Server{
++		conf: ServerConfig{
++			Config: Config{
++				ClientsContainer: &clientsContainer{
++					OnCustomUpstreamConfig: func(
++						_ string,
++						cliAddr netip.Addr,
++					) (conf *proxy.CustomUpstreamConfig) {
++						gotAddr = cliAddr
++
++						return wantConf
++					},
++				},
++			},
++		},
++	}
++
++	dctx := &dnsContext{
++		proxyCtx: &proxy.DNSContext{
++			Addr: netip.AddrPortFrom(proxyAddr, 53),
++		},
++		ecsClientAddr: ecsAddr,
++	}
++
++	ctx := testutil.ContextWithTimeout(t, testTimeout)
++	s.setCustomUpstream(ctx, testLogger, dctx.proxyCtx, "", dctx.clientAddr())
++
++	assert.Equal(t, ecsAddr, gotAddr)
++	assert.Same(t, wantConf, dctx.proxyCtx.CustomUpstreamConfig)
++}
+diff --git a/internal/dnsforward/filter.go b/internal/dnsforward/filter.go
+index 66816c2d..38d3395b 100644
+--- a/internal/dnsforward/filter.go
++++ b/internal/dnsforward/filter.go
+@@ -18,7 +18,7 @@ import (
+ func (s *Server) clientRequestFilteringSettings(dctx *dnsContext) (setts *filtering.Settings) {
+ 	setts = s.dnsFilter.Settings()
+ 	setts.ProtectionEnabled = dctx.protectionEnabled
+-	s.dnsFilter.ApplyAdditionalFiltering(dctx.proxyCtx.Addr.Addr(), dctx.clientID, setts)
++	s.dnsFilter.ApplyAdditionalFiltering(dctx.clientAddr(), dctx.clientID, setts)
+ 
+ 	return setts
+ }
+diff --git a/internal/dnsforward/http.go b/internal/dnsforward/http.go
+index c1b60ef5..3f2b4ea3 100644
+--- a/internal/dnsforward/http.go
++++ b/internal/dnsforward/http.go
+@@ -73,6 +73,9 @@ type jsonDNSConfig struct {
+ 	// EDNSCSUseCustom defines if EDNSCSCustomIP should be used.
+ 	EDNSCSUseCustom *bool `json:"edns_cs_use_custom"`
+ 
++	// EDNSCSUseClientAddr defines if the client address comes from ECS.
++	EDNSCSUseClientAddr *bool `json:"edns_cs_use_client_addr"`
++
+ 	// DNSSECEnabled defines if DNSSEC is enabled.
+ 	DNSSECEnabled *bool `json:"dnssec_enabled"`
+ 
+@@ -163,6 +166,7 @@ func (s *Server) getDNSConfig(ctx context.Context) (c *jsonDNSConfig) {
+ 	customIP := s.conf.EDNSClientSubnet.CustomIP
+ 	enableEDNSClientSubnet := s.conf.EDNSClientSubnet.Enabled
+ 	useCustom := s.conf.EDNSClientSubnet.UseCustom
++	useClientAddrFromECS := s.conf.EDNSClientSubnet.UseClientAddrFromECS
+ 
+ 	enableDNSSEC := s.conf.EnableDNSSEC
+ 	aaaaDisabled := s.conf.AAAADisabled
+@@ -209,6 +213,7 @@ func (s *Server) getDNSConfig(ctx context.Context) (c *jsonDNSConfig) {
+ 		EDNSCSCustomIP:           customIP,
+ 		EDNSCSEnabled:            &enableEDNSClientSubnet,
+ 		EDNSCSUseCustom:          &useCustom,
++		EDNSCSUseClientAddr:      &useClientAddrFromECS,
+ 		DNSSECEnabled:            &enableDNSSEC,
+ 		DisableIPv6:              &aaaaDisabled,
+ 		BlockedResponseTTL:       &blockedResponseTTL,
+@@ -659,6 +664,7 @@ func (s *Server) setConfigRestartable(dc *jsonDNSConfig) (shouldRestart bool) {
+ 		setIfNotNil(&s.conf.FallbackDNS, dc.Fallbacks),
+ 		setIfNotNil(&s.conf.EDNSClientSubnet.Enabled, dc.EDNSCSEnabled),
+ 		setIfNotNil(&s.conf.EDNSClientSubnet.UseCustom, dc.EDNSCSUseCustom),
++		setIfNotNil(&s.conf.EDNSClientSubnet.UseClientAddrFromECS, dc.EDNSCSUseClientAddr),
+ 		setIfNotNil(&s.conf.CacheEnabled, dc.CacheEnabled),
+ 		setIfNotNil(&s.conf.CacheSize, dc.CacheSize),
+ 		setIfNotNil(&s.conf.CacheMinTTL, dc.CacheMinTTL),
+diff --git a/internal/dnsforward/middleware.go b/internal/dnsforward/middleware.go
+index df31d565..c068a5e8 100644
+--- a/internal/dnsforward/middleware.go
++++ b/internal/dnsforward/middleware.go
+@@ -4,6 +4,9 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"log/slog"
++	"net"
++	"net/netip"
++	"slices"
+ 	"time"
+ 
+ 	"github.com/AdguardTeam/AdGuardHome/internal/aghnet"
+@@ -34,7 +37,9 @@ func (s *Server) Wrap(h proxy.Handler) (wrapped proxy.Handler) {
+ 			return nil
+ 		}
+ 
+-		blocked, _ := s.IsBlockedClient(pctx.Addr.Addr(), clientID)
++		ctx, clientAddr := s.withECSClientAddr(ctx, pctx)
++
++		blocked, _ := s.IsBlockedClient(clientAddr, clientID)
+ 		if blocked {
+ 			return s.serveBlockedResponse(pctx)
+ 		}
+@@ -54,6 +59,137 @@ func (s *Server) Wrap(h proxy.Handler) (wrapped proxy.Handler) {
+ 	return proxy.HandlerFunc(f)
+ }
+ 
++// withECSClientAddr returns the context carrying the ECS client address, if
++// any, and the address to use for client identification: the one advertised in
++// the EDNS Client Subnet option when it's enabled, the request comes from a
++// trusted proxy, and the option carries a host address, or the connection
++// address otherwise.
++//
++// When the client address is taken from ECS, the ECS option is removed from the
++// request.  It carries the client's full, often private, address and is only
++// meant for AdGuard Home, so it must not be passed on to the upstreams.  The
++// EDNS Client Subnet settings then apply as if the request had come without it.
++//
++// While the option is enabled, ECS from senders that are not trusted proxies is
++// removed as well.  Such an option is either a client posing as another one or
++// a forwarder that isn't trusted, for example one sending from an unexpected
++// address, and in both cases it may carry a client address that must not reach
++// the upstreams either.
++func (s *Server) withECSClientAddr(
++	ctx context.Context,
++	pctx *proxy.DNSContext,
++) (newCtx context.Context, addr netip.Addr) {
++	addr = pctx.Addr.Addr()
++
++	enabled, trusted := s.ecsClientAddrPolicy(addr)
++	if !enabled {
++		return ctx, addr
++	}
++
++	if !trusted {
++		removeECS(pctx.Req)
++
++		return ctx, addr
++	}
++
++	ecsAddr, ok := ecsClientAddr(pctx.Req)
++	if !ok {
++		return ctx, addr
++	}
++
++	removeECS(pctx.Req)
++
++	return contextWithECSClientAddr(ctx, ecsAddr), ecsAddr
++}
++
++// removeECS removes all EDNS Client Subnet options from req and keeps the rest
++// of its OPT record.  req must not be nil.
++func removeECS(req *dns.Msg) {
++	opt := req.IsEdns0()
++	if opt == nil {
++		return
++	}
++
++	opt.Option = slices.DeleteFunc(opt.Option, func(o dns.EDNS0) (isECS bool) {
++		_, isECS = o.(*dns.EDNS0_SUBNET)
++
++		return isECS
++	})
++}
++
++// ecsClientAddrPolicy returns whether client identification by the EDNS Client
++// Subnet option is enabled and, if so, whether remote is a trusted proxy.  ECS
++// is only trusted from trusted proxies, the same list that is used for the real
++// client address of DoH requests.
++func (s *Server) ecsClientAddrPolicy(remote netip.Addr) (enabled, trusted bool) {
++	s.serverLock.RLock()
++	defer s.serverLock.RUnlock()
++
++	if !s.conf.EDNSClientSubnet.UseClientAddrFromECS {
++		return false, false
++	}
++
++	remote = remote.Unmap()
++	for _, p := range s.conf.TrustedProxies {
++		if p.Contains(remote) {
++			return true, true
++		}
++	}
++
++	return true, false
++}
++
++// ecsClientAddr extracts the client IP from the EDNS Client Subnet option, or
++// the zero address and false if absent.
++func ecsClientAddr(req *dns.Msg) (addr netip.Addr, ok bool) {
++	opt := req.IsEdns0()
++	if opt == nil {
++		return netip.Addr{}, false
++	}
++
++	for _, o := range opt.Option {
++		ecs, isSubnet := o.(*dns.EDNS0_SUBNET)
++		if !isSubnet {
++			continue
++		}
++
++		if addr, ok = ecsSubnetAddr(ecs); ok {
++			return addr, true
++		}
++	}
++
++	return netip.Addr{}, false
++}
++
++// ecsSubnetAddr returns the client address from an EDNS Client Subnet option,
++// or the zero address and false if the option is absent or invalid.
++func ecsSubnetAddr(ecs *dns.EDNS0_SUBNET) (addr netip.Addr, ok bool) {
++	var ip net.IP
++	var hostLen uint8
++	switch ecs.Family {
++	case 1:
++		// IPv4.
++		ip, hostLen = ecs.Address.To4(), 32
++	case 2:
++		// IPv6.
++		ip, hostLen = ecs.Address, 128
++	default:
++		return netip.Addr{}, false
++	}
++
++	// Only a host address identifies a single client.
++	if ip == nil || ecs.SourceNetmask != hostLen {
++		return netip.Addr{}, false
++	}
++
++	addr, ok = netip.AddrFromSlice(ip)
++	if !ok || !addr.IsValid() || addr.IsUnspecified() {
++		return netip.Addr{}, false
++	}
++
++	return addr, true
++}
++
+ // serveBlockedResponse sets a protocol-appropriate response for a request that
+ // was blocked by access settings.  pctx must be filled with the request.
+ func (s *Server) serveBlockedResponse(pctx *proxy.DNSContext) (err error) {
+diff --git a/internal/dnsforward/process.go b/internal/dnsforward/process.go
+index d3f30b73..4323b741 100644
+--- a/internal/dnsforward/process.go
++++ b/internal/dnsforward/process.go
+@@ -21,6 +21,9 @@ import (
+ type dnsContext struct {
+ 	proxyCtx *proxy.DNSContext
+ 
++	// ecsClientAddr is the client address from the EDNS Client Subnet option.
++	ecsClientAddr netip.Addr
++
+ 	// setts are the filtering settings for the client.
+ 	setts *filtering.Settings
+ 
+@@ -59,6 +62,16 @@ type dnsContext struct {
+ 	isDHCPHost bool
+ }
+ 
++// clientAddr returns the ECS client address if set, or the connection address
++// otherwise.
++func (dctx *dnsContext) clientAddr() netip.Addr {
++	if dctx.ecsClientAddr.IsValid() {
++		return dctx.ecsClientAddr
++	}
++
++	return dctx.proxyCtx.Addr.Addr()
++}
++
+ // resultCode is the result of a request processing function.
+ type resultCode int
+ 
+@@ -110,7 +123,13 @@ func (s *Server) processInitial(
+ 	defer l.DebugContext(ctx, "finished processing initial")
+ 
+ 	pctx := dctx.proxyCtx
+-	s.processClientIP(ctx, l, pctx.Addr.Addr())
++
++	// Check for the ECS client address passed from the middleware.
++	if ecsAddr, ok := ecsClientAddrFromContext(ctx); ok {
++		dctx.ecsClientAddr = ecsAddr
++	}
++
++	s.processClientIP(ctx, l, dctx.clientAddr())
+ 
+ 	q := pctx.Req.Question[0]
+ 	qt := q.Qtype
+@@ -479,7 +498,7 @@ func (s *Server) processUpstream(
+ 		return resultCodeFinish
+ 	}
+ 
+-	s.setCustomUpstream(ctx, l, pctx, dctx.clientID)
++	s.setCustomUpstream(ctx, l, pctx, dctx.clientID, dctx.clientAddr())
+ 
+ 	// Process the request further since it wasn't filtered.
+ 	prx := s.proxy()
+@@ -528,12 +547,12 @@ func (s *Server) setCustomUpstream(
+ 	l *slog.Logger,
+ 	pctx *proxy.DNSContext,
+ 	clientID string,
++	cliAddr netip.Addr,
+ ) {
+-	if !pctx.Addr.IsValid() || s.conf.ClientsContainer == nil {
++	if !cliAddr.IsValid() || s.conf.ClientsContainer == nil {
+ 		return
+ 	}
+ 
+-	cliAddr := pctx.Addr.Addr()
+ 	upsConf := s.conf.ClientsContainer.CustomUpstreamConfig(clientID, cliAddr)
+ 	if upsConf != nil {
+ 		l.DebugContext(
+diff --git a/internal/dnsforward/stats.go b/internal/dnsforward/stats.go
+index a0b5a72d..09efd09a 100644
+--- a/internal/dnsforward/stats.go
++++ b/internal/dnsforward/stats.go
+@@ -29,7 +29,7 @@ func (s *Server) processQueryLogsAndStats(
+ 	host := aghnet.NormalizeDomain(q.Name)
+ 	processingTime := time.Since(dctx.startTime)
+ 
+-	ip := pctx.Addr.Addr().AsSlice()
++	ip := dctx.clientAddr().AsSlice()
+ 	s.anonymizer.Load()(ip)
+ 	ipStr := net.IP(ip).String()
+ 
+diff --git a/internal/dnsforward/testdata/TestDNSForwardHTTP_handleGetConfig.json b/internal/dnsforward/testdata/TestDNSForwardHTTP_handleGetConfig.json
+index 9a3e4750..c7e589c7 100644
+--- a/internal/dnsforward/testdata/TestDNSForwardHTTP_handleGetConfig.json
++++ b/internal/dnsforward/testdata/TestDNSForwardHTTP_handleGetConfig.json
+@@ -38,7 +38,8 @@
+     "use_private_ptr_resolvers": false,
+     "local_ptr_upstreams": [],
+     "edns_cs_use_custom": false,
+-    "edns_cs_custom_ip": ""
++    "edns_cs_custom_ip": "",
++    "edns_cs_use_client_addr": false
+   },
+   "fastest_addr": {
+     "upstream_dns": [
+@@ -79,7 +80,8 @@
+     "use_private_ptr_resolvers": false,
+     "local_ptr_upstreams": [],
+     "edns_cs_use_custom": false,
+-    "edns_cs_custom_ip": ""
++    "edns_cs_custom_ip": "",
++    "edns_cs_use_client_addr": false
+   },
+   "parallel": {
+     "upstream_dns": [
+@@ -120,6 +122,7 @@
+     "use_private_ptr_resolvers": false,
+     "local_ptr_upstreams": [],
+     "edns_cs_use_custom": false,
+-    "edns_cs_custom_ip": ""
++    "edns_cs_custom_ip": "",
++    "edns_cs_use_client_addr": false
+   }
+ }
+diff --git a/internal/dnsforward/testdata/TestDNSForwardHTTP_handleSetConfig.json b/internal/dnsforward/testdata/TestDNSForwardHTTP_handleSetConfig.json
+index 37e25945..3866b58d 100644
+--- a/internal/dnsforward/testdata/TestDNSForwardHTTP_handleSetConfig.json
++++ b/internal/dnsforward/testdata/TestDNSForwardHTTP_handleSetConfig.json
+@@ -43,7 +43,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "bootstraps": {
+@@ -86,7 +87,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "blocking_mode_good": {
+@@ -130,7 +132,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "blocking_mode_bad": {
+@@ -174,7 +177,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "ratelimit": {
+@@ -218,7 +222,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "ratelimit_subnet_len": {
+@@ -264,7 +269,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "ratelimit_whitelist_not_ip": {
+@@ -311,7 +317,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "edns_cs_enabled": {
+@@ -355,7 +362,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "edns_cs_use_custom": {
+@@ -401,7 +409,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": true,
+-      "edns_cs_custom_ip": "1.2.3.4"
++      "edns_cs_custom_ip": "1.2.3.4",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "edns_cs_use_custom_bad_ip": {
+@@ -447,7 +456,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "dnssec_enabled": {
+@@ -491,7 +501,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "cache_size": {
+@@ -535,7 +546,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "cache_enabled": {
+@@ -580,7 +592,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "upstream_mode_parallel": {
+@@ -624,7 +637,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "upstream_mode_fastest_addr": {
+@@ -668,7 +682,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "upstream_dns_bad": {
+@@ -714,7 +729,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "bootstraps_bad": {
+@@ -760,7 +776,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "cache_bad_ttl": {
+@@ -805,7 +822,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "upstream_mode_bad": {
+@@ -849,7 +867,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "local_ptr_upstreams_good": {
+@@ -897,7 +916,8 @@
+         "123.123.123.123"
+       ],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "local_ptr_upstreams_bad": {
+@@ -944,7 +964,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "local_ptr_upstreams_null": {
+@@ -988,7 +1009,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "fallbacks": {
+@@ -1036,7 +1058,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "blocked_response_ttl": {
+@@ -1080,7 +1103,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "multiple_domain_specific_upstreams": {
+@@ -1127,7 +1151,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   },
+   "upstream_timeout": {
+@@ -1171,7 +1196,8 @@
+       "use_private_ptr_resolvers": false,
+       "local_ptr_upstreams": [],
+       "edns_cs_use_custom": false,
+-      "edns_cs_custom_ip": ""
++      "edns_cs_custom_ip": "",
++      "edns_cs_use_client_addr": false
+     }
+   }
+ }
+diff --git a/internal/home/dns.go b/internal/home/dns.go
+index 32d93054..fb3db0a5 100644
+--- a/internal/home/dns.go
++++ b/internal/home/dns.go
+@@ -310,6 +310,7 @@ func dnsConfigToInternal(
+ 		ednsClientSubnet.CustomIP = c.EDNSClientSubnet.CustomIP
+ 		ednsClientSubnet.Enabled = c.EDNSClientSubnet.Enabled
+ 		ednsClientSubnet.UseCustom = c.EDNSClientSubnet.UseCustom
++		ednsClientSubnet.UseClientAddrFromECS = c.EDNSClientSubnet.UseClientAddrFromECS
+ 	}
+ 
+ 	return dnsforward.Config{
+diff --git a/openapi/openapi.yaml b/openapi/openapi.yaml
+index 7c927bb7..cb36c29c 100644
+--- a/openapi/openapi.yaml
++++ b/openapi/openapi.yaml
+@@ -1635,6 +1635,13 @@
+           'type': 'boolean'
+         'edns_cs_custom_ip':
+           'type': 'string'
++        'edns_cs_use_client_addr':
++          'type': 'boolean'
++          'description': >
++            Client address from EDNS Client Subnet instead of connection
++            address.  Only applies to requests from trusted proxies with a /32
++            or /128 subnet.  An ECS option used this way is not passed on to
++            the upstreams, and neither is ECS from other senders.
+         'disable_ipv6':
+           'type': 'boolean'
+         'dnssec_enabled':

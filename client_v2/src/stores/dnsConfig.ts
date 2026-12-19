@@ -34,6 +34,7 @@ type DnsConfigState = {
     ratelimit_subnet_len_ipv6?: number;
     edns_cs_use_custom?: boolean;
     edns_cs_custom_ip?: string;
+    edns_cs_use_client_addr?: boolean;
     cache_size?: number;
     cache_ttl_max?: number;
     cache_ttl_min?: number;
@@ -67,6 +68,7 @@ const initialState: DnsConfigState = {
     resolve_clients: false,
     use_private_ptr_resolvers: false,
     default_local_ptr_upstreams: [],
+    edns_cs_use_client_addr: false,
 };
 
 const [state, setState] = createStore<DnsConfigState>(initialState);
